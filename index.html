@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Art Museum - WebGL</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { overflow: hidden; background: #111; font-family: system-ui, sans-serif; color: #eee; }
+  canvas { display: block; touch-action: none; }
+  .panel { position: fixed; background: rgba(15,15,20,.85); border-radius: 10px; padding: 14px; }
+  #menu { top: 12px; left: 12px; width: 230px; }
+  #menu h1 { font-size: 17px; margin-bottom: 6px; }
+  #menu p { font-size: 12px; color: #bbb; margin-bottom: 8px; line-height: 1.5; }
+  button { background: #2d3142; color: #fff; border: 0; border-radius: 6px; padding: 7px 9px; margin: 2px; cursor: pointer; font-size: 12px; }
+  button:hover { background: #4f5d95; }
+  #info { right: 12px; bottom: 12px; width: 300px; display: none; }
+  #info h2 { font-size: 16px; margin-bottom: 4px; }
+  #info p { font-size: 13px; line-height: 1.5; margin-bottom: 8px; }
+  #tip { position: fixed; display: none; pointer-events: none; background: #000c; padding: 4px 8px; border-radius: 5px; font-size: 12px; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="menu" class="panel">
+  <h1>Virtual Art Museum</h1>
+  <p>Move: W A S D / arrow keys<br>Look: drag the mouse<br>Read: click a painting</p>
+  <div id="rooms"></div>
+  <button id="tour">Start tour</button>
+  <button id="lights">Night mode</button>
+</div>
+<div id="info" class="panel">
+  <h2 id="title"></h2>
+  <p id="desc"></p>
+  <button id="close">Close</button>
+</div>
+<div id="tip"></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111111);
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 100);
+camera.rotation.order = 'YXZ';
+camera.position.set(0, 1.7, 8);
+
+// ---------- Lighting ----------
+const ambient = new THREE.AmbientLight(0xffffff, 1.1);
+const sun = new THREE.DirectionalLight(0xfff1dd, 0.7);
+sun.position.set(3, 8, 5);
+scene.add(ambient, sun);
+
+// ---------- Procedural textures ----------
+function canvasTexture(size, draw) {
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  draw(c.getContext('2d'), size);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+const floorTex = canvasTexture(256, (g, s) => {
+  for (let i = 0; i < 8; i++) {
+    g.fillStyle = `hsl(28, 42%, ${28 + (i * 7) % 14}%)`;
+    g.fillRect(i * s / 8, 0, s / 8 - 2, s);
+  }
+});
+floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping;
+floorTex.repeat.set(5, 9);
+
+// ---------- Building ----------
+function box(w, h, d, x, y, z, material) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  scene.add(m);
+  return m;
+}
+const wallMats = [0xe9e2d3, 0xd5e0e6, 0xe6d8de].map(c => new THREE.MeshLambertMaterial({ color: c }));
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 36), new THREE.MeshLambertMaterial({ map: floorTex }));
+floor.rotation.x = -Math.PI / 2;
+floor.position.z = -8;
+scene.add(floor);
+const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(14, 36), new THREE.MeshLambertMaterial({ color: 0x8a8a92 }));
+ceiling.rotation.x = Math.PI / 2;
+ceiling.position.set(0, 4.5, -8);
+scene.add(ceiling);
+
+// Three rooms, each 12 units long, centred at z = 4, -8, -20
+const roomZ = [4, -8, -20];
+roomZ.forEach((z, i) => {
+  box(0.3, 4.5, 12, -7, 2.25, z, wallMats[i]);
+  box(0.3, 4.5, 12,  7, 2.25, z, wallMats[i]);
+});
+box(14, 4.5, 0.3, 0, 2.25, 10, wallMats[0]);
+box(14, 4.5, 0.3, 0, 2.25, -26, wallMats[2]);
+// Dividing walls with a doorway in the middle
+[-2, -14].forEach((z, i) => {
+  box(5.5, 4.5, 0.3, -4.25, 2.25, z, wallMats[i + 1]);
+  box(5.5, 4.5, 0.3,  4.25, 2.25, z, wallMats[i + 1]);
+  box(3, 1.3, 0.3, 0, 3.85, z, wallMats[i + 1]);
+});
+
+// ---------- Original generative paintings ----------
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const colour = (h, l = 55) => `hsl(${h}, 70%, ${l}%)`;
+
+const styles = {
+  circles(g, s, hue) {
+    for (let i = 0; i < 40; i++) {
+      g.fillStyle = colour(hue + rand() * 90, 35 + rand() * 40);
+      g.beginPath(); g.arc(rand() * s, rand() * s, 15 + rand() * 70, 0, 7); g.fill();
+    }
+  },
+  blocks(g, s, hue) {
+    for (let x = 0; x < 6; x++) for (let y = 0; y < 6; y++) {
+      g.fillStyle = colour(hue + rand() * 120, 30 + rand() * 45);
+      g.fillRect(x * s / 6 + 4, y * s / 6 + 4, s / 6 - 8, s / 6 - 8);
+    }
+  },
+  waves(g, s, hue) {
+    for (let i = 0; i < 14; i++) {
+      g.fillStyle = colour(hue + i * 8, 25 + i * 4);
+      g.beginPath(); g.moveTo(0, s);
+      for (let x = 0; x <= s; x += 8) g.lineTo(x, i * s / 14 + Math.sin(x / 45 + i) * 22);
+      g.lineTo(s, s); g.fill();
+    }
+  },
+  rays(g, s, hue) {
+    for (let i = 0; i < 36; i++) {
+      g.fillStyle = colour(hue + (i % 2) * 150 + i * 2);
+      g.beginPath(); g.moveTo(s / 2, s / 2);
+      g.arc(s / 2, s / 2, s, i * Math.PI / 18, (i + 1) * Math.PI / 18); g.fill();
+    }
+    g.fillStyle = colour(hue + 60, 75);
+    g.beginPath(); g.arc(s / 2, s / 2, s / 6, 0, 7); g.fill();
+  }
+};
+
+const exhibits = [
+  ['Bubble Festival', 'circles', 10,  'Overlapping circles of different sizes create depth.'],
+  ['Ocean Layers',    'waves',   190, 'Stacked sine curves suggest a moving sea.'],
+  ['City Grid',       'blocks',  200, 'A grid of coloured squares, like windows at dusk.'],
+  ['Sunburst',        'rays',    30,  'Alternating wedges draw the eye to the centre.'],
+  ['Forest Bubbles',  'circles', 90,  'Green and teal circles like leaves seen from above.'],
+  ['Desert Dunes',    'waves',   20,  'Warm bands shaped with a sine function.'],
+  ['Mosaic Garden',   'blocks',  80,  'Random shades arranged in a strict order.'],
+  ['Violet Star',     'rays',    260, 'Radial symmetry built from circular arcs.'],
+  ['Night Lanterns',  'circles', 250, 'Cool circles that glow against a dark base.'],
+  ['Twilight Hills',  'waves',   270, 'Soft layers fading like distant hills.'],
+  ['Candy Tiles',     'blocks',  300, 'A playful study of pink and orange tones.'],
+  ['Green Compass',   'rays',    130, 'Sharp rays pointing in every direction.']
+];
+
+const paintings = [];
+exhibits.forEach(([title, style, hue, desc], i) => {
+  const tex = canvasTexture(512, (g, s) => {
+    g.fillStyle = colour(hue, 15); g.fillRect(0, 0, s, s);
+    styles[style](g, s, hue);
+  });
+  const room = Math.floor(i / 4), slot = i % 4;
+  const side = slot < 2 ? -1 : 1;
+  const z = roomZ[room] + (slot % 2 ? -2.8 : 2.8);
+
+  const group = new THREE.Group();
+  const frame = new THREE.Mesh(new THREE.BoxGeometry(2.3, 2.3, 0.08), new THREE.MeshLambertMaterial({ color: 0x5a3d1e }));
+  const art = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: tex }));
+  art.position.z = 0.05;
+  art.userData = { title, desc, group };
+  group.add(frame, art);
+  group.position.set(side * 6.8, 2.1, z);
+  group.rotation.y = -side * Math.PI / 2;
+  scene.add(group);
+  paintings.push(art);
+});
+
+// ---------- Rotating sculptures with a custom GLSL shader ----------
+const shader = new THREE.ShaderMaterial({
+  uniforms: { time: { value: 0 } },
+  vertexShader: `
+    varying vec3 vNormal;
+    varying vec3 vPos;
+    void main() {
+      vNormal = normalize(normalMatrix * normal);
+      vPos = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: `
+    uniform float time;
+    varying vec3 vNormal;
+    varying vec3 vPos;
+    void main() {
+      vec3 base = 0.5 + 0.5 * cos(time + vPos.y * 3.0 + vec3(0.0, 2.0, 4.0));
+      float rim = pow(1.0 - abs(vNormal.z), 2.0);
+      gl_FragColor = vec4(base * 0.8 + rim, 1.0);
+    }`
+});
+const shapes = [
+  new THREE.TorusKnotGeometry(0.45, 0.15, 120, 16),
+  new THREE.IcosahedronGeometry(0.65, 0),
+  new THREE.TorusGeometry(0.5, 0.2, 24, 60)
+];
+const sculptures = shapes.map((geo, i) => {
+  box(1, 1, 1, 3, 0.5, roomZ[i], new THREE.MeshLambertMaterial({ color: 0xf5f5f5 }));
+  const m = new THREE.Mesh(geo, shader);
+  m.position.set(3, 1.85, roomZ[i]);
+  scene.add(m);
+  return m;
+});
+
+// ---------- Controls ----------
+const keys = {};
+let yaw = 0, pitch = 0, dragging = false, moved = 0, last, target = null, tourIndex = -1, timer = 0;
+
+addEventListener('keydown', e => { keys[e.code] = true; stopTour(); target = null; });
+addEventListener('keyup', e => keys[e.code] = false);
+addEventListener('blur', () => Object.keys(keys).forEach(k => keys[k] = false));
+
+const canvas = renderer.domElement;
+canvas.addEventListener('pointerdown', e => {
+  dragging = true; moved = 0; last = [e.clientX, e.clientY];
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', e => {
+  if (dragging) {
+    const dx = e.clientX - last[0], dy = e.clientY - last[1];
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (moved > 5) {
+      stopTour(); target = null;
+      yaw += dx * 0.004;
+      pitch = THREE.MathUtils.clamp(pitch + dy * 0.004, -1, 1);
+    }
+    last = [e.clientX, e.clientY];
+  }
+  const hit = pick(e);
+  tip.style.display = hit ? 'block' : 'none';
+  canvas.style.cursor = hit ? 'pointer' : 'grab';
+  if (hit) {
+    tip.textContent = hit.userData.title;
+    tip.style.left = e.clientX + 12 + 'px';
+    tip.style.top = e.clientY + 12 + 'px';
+  }
+});
+canvas.addEventListener('pointerup', e => {
+  dragging = false;
+  const hit = pick(e);
+  if (moved <= 5 && hit) { stopTour(); view(hit); }
+});
+
+const raycaster = new THREE.Raycaster();
+function pick(e) {
+  const mouse = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(mouse, camera);
+  const hit = raycaster.intersectObjects(scene.children, true)[0];   // walls block the ray
+  return hit && hit.object.userData.title ? hit.object : null;
+}
+
+// ---------- Fly to a painting or room ----------
+function flyTo(x, z, newYaw) {
+  // keep the turn under half a circle
+  newYaw = yaw + Math.atan2(Math.sin(newYaw - yaw), Math.cos(newYaw - yaw));
+  // go through the doorways when changing rooms
+  const path = [];
+  const from = roomOf(camera.position.z), to = roomOf(z);
+  const step = Math.sign(to - from);
+  for (let r = from; r !== to; r += step) {
+    const door = step > 0 ? [-2, -14][r] : [-2, -14][r - 1];
+    path.push(new THREE.Vector3(0, 1.7, door + step), new THREE.Vector3(0, 1.7, door - step));
+  }
+  path.push(new THREE.Vector3(x, 1.7, z));
+  target = { path, yaw: newYaw };
+}
+const roomOf = z => z > -2 ? 0 : z > -14 ? 1 : 2;
+
+function view(art) {
+  const g = art.userData.group;
+  const side = Math.sign(g.position.x);
+  flyTo(side * 3.6, g.position.z, -side * Math.PI / 2);
+  pitch = 0;
+  title.textContent = art.userData.title;
+  desc.textContent = art.userData.desc;
+  info.style.display = 'block';
+}
+
+function stopTour() {
+  tourIndex = -1;
+  tour.textContent = 'Start tour';
+}
+
+['Room 1', 'Room 2', 'Room 3'].forEach((name, i) => {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.onclick = () => { stopTour(); pitch = 0; info.style.display = 'none'; flyTo(0, roomZ[i] + 4, 0); b.blur(); };
+  rooms.appendChild(b);
+});
+tour.onclick = () => {
+  if (tourIndex >= 0) { stopTour(); target = null; }
+  else { tourIndex = 0; timer = 0; view(paintings[0]); tour.textContent = 'Stop tour'; }
+  tour.blur();
+};
+let night = false;
+lights.onclick = () => {
+  night = !night;
+  ambient.intensity = night ? 0.25 : 1.1;
+  sun.intensity = night ? 0.15 : 0.7;
+  lights.textContent = night ? 'Day mode' : 'Night mode';
+  lights.blur();
+};
+document.getElementById('close').onclick = () => info.style.display = 'none';
+
+// Simple wall collision
+function allowed(x, z) {
+  if (Math.abs(x) > 6.2 || z > 9.3 || z < -25.3) return false;
+  if ([-2, -14].some(w => Math.abs(z - w) < 0.6) && Math.abs(x) > 1.1) return false;
+  return !roomZ.some(r => Math.abs(x - 3) < 0.9 && Math.abs(z - r) < 0.9);
+}
+
+// ---------- Animation loop ----------
+const clock = new THREE.Clock();
+function animate() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  shader.uniforms.time.value += dt;
+  sculptures.forEach(s => { s.rotation.y += dt * 0.6; s.rotation.x += dt * 0.25; });
+
+  if (target) {
+    const next = target.path[0];
+    if (next) {
+      const gap = next.clone().sub(camera.position);
+      const move = Math.min(gap.length(), dt * 8);
+      camera.position.add(gap.setLength(move));
+      if (camera.position.distanceTo(next) < 0.01) target.path.shift();
+    }
+    yaw += (target.yaw - yaw) * Math.min(1, dt * 4);
+    if (!target.path.length && Math.abs(target.yaw - yaw) < 0.01) target = null;
+  } else if (tourIndex >= 0) {
+    timer += dt;
+    if (timer > 3) {
+      timer = 0;
+      tourIndex = (tourIndex + 1) % paintings.length;
+      view(paintings[tourIndex]);
+    }
+  }
+
+  const forward = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
+  const right = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  const speed = 4 * dt;
+  const dx = (-Math.sin(yaw) * forward + Math.cos(yaw) * right) * speed;
+  const dz = (-Math.cos(yaw) * forward - Math.sin(yaw) * right) * speed;
+  if (allowed(camera.position.x + dx, camera.position.z)) camera.position.x += dx;
+  if (allowed(camera.position.x, camera.position.z + dz)) camera.position.z += dz;
+
+  camera.rotation.set(pitch, yaw, 0);
+  renderer.render(scene, camera);
+  requestAnimationFrame(animate);
+}
+animate();
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
